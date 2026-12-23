@@ -348,6 +348,31 @@
       await wait(2500);
       return screen();
     },
+    /** Плеер Lampa: что играет, перемотка в секундах (to, by), act — play, pause, next, previous. */
+    async player(o) {
+      const v = video(), pv = L.PlayerVideo || {}, list = L.PlayerPlaylist || {};
+      if (!opened() || !v) return { open: false };
+      const was = v.currentTime, seek = o.to != null || o.by != null;
+      if (seek) {
+        const end = isFinite(v.duration) ? v.duration - 3 : Infinity, t = Math.max(0, Math.min(end, o.to != null ? +o.to : was + +o.by)), paused = v.paused;
+        if (pv.to) pv.to(t); else v.currentTime = t;
+        if (paused && o.act !== 'play') pv.pause ? pv.pause() : v.pause();
+        await until(() => !v.seeking && v.readyState > 2, 12000);
+      }
+      if (o.act === 'pause') pv.pause ? pv.pause() : v.pause();
+      if (o.act === 'play') pv.play ? pv.play() : v.play();
+      if (o.act === 'next' || o.act === 'previous') {
+        const go = o.act === 'next' ? list.next : list.prev;
+        if (!go) throw new Error('эта сборка Lampa не умеет переключать серии командой');
+        const src = v.currentSrc;
+        go();
+        if (!await until(() => { const n = video(); return n && n.currentSrc !== src && n.duration > 0; }, 15000)) throw new Error('другая серия не включилась: возможно, эта последняя в списке');
+      }
+      await wait(400);
+      const out = Object.assign({ open: true }, player());
+      if (seek) out.was = clock(was);
+      return out;
+    },
     async back() { L.Controller.back(); await wait(1200); return screen(); }
   };
 
