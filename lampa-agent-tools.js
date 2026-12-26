@@ -152,11 +152,22 @@
   const page = () => { const a = L.Activity.active(); if (!a || !a.activity) return null; const r = a.activity.render(); return r[0] || r; };
   const video = find1('.player video');
   const layer = (name, root, more) => Object.assign({ name: name, root: root, open: () => !!root() }, more);
+  /** Окно, о котором мы не знаем: страница расширений или окно чужого плагина. Лежит прямо в body, заметного размера и с кнопками. */
+  const ignored = new WeakSet(); // то, что не закрывается: не окно, а украшение поверх страницы
+  function stranger() {
+    const ours = LAYERS.map(l => l.root !== stranger && l.root()).concat(document.querySelector('.head')).filter(Boolean);
+    return Array.from(document.body.children).filter(e => {
+      if (ignored.has(e) || ours.some(x => e.contains(x))) return false;
+      const b = e.getBoundingClientRect(), w = Math.min(b.right, innerWidth) - Math.max(b.left, 0), h = Math.min(b.bottom, innerHeight) - Math.max(b.top, 0);
+      return w > 0 && h > 0 && w * h > innerWidth * innerHeight / 4 && all(e, '.selector').some(visible);
+    }).pop();
+  }
   const LAYERS = [
     layer('список', find1('.selectbox'), { open: () => on('selectbox--open'), title: '.selectbox__title', close: () => L.Select.close() }),
     layer('ввод', find1('.settings-input'), { title: '.settings-input__title' }),
     layer('окно', () => all(document, '.modal').filter(e => !e.classList.contains('hide')).pop(), { title: '.modal__title', close: () => L.Modal.close() }),
     layer('поиск', find1('.search-box, .search')),
+    layer('другое окно', stranger),
     layer('плеер', find1('.player'), { open: () => { try { return !!L.Player.opened(); } catch (e) { return !!video(); } }, close: () => L.Player.close() }),
     layer('настройки', find1('.settings'), { open: () => on('settings--open') }),
     layer('меню', find1('.menu'), { open: () => on('menu--open'), close: () => L.Controller.toggle('content') }),
@@ -187,9 +198,10 @@
   }
   /** Убрать всё, что лежит поверх страницы: запуск начинается с чистого места. */
   async function clear() {
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < 12; i++) {
       const at = top();
       if (isPage(at)) return;
+      if (i > 2 && at.root === stranger) { ignored.add(at.root()); continue; }
       if (at.close) at.close(); else L.Controller.back();
       await wait(500);
     }
@@ -227,12 +239,12 @@
   };
   /** Надпись: видимая, спрятанная стилем, подсказка, имя значка, а в крайнем случае — класс: молча не пропускаем ничего. */
   function parts(e) {
-    const seen = String(e.innerText || '').split(/\n+/).map(squeeze).filter(Boolean);
+    const seen = String(e.innerText || '').split(/\n+/).map(squeeze).filter(x => x && x !== '●');
     if (seen.length) return seen;
     const icon = Object.keys(ICONS).find(x => e.classList.contains(x));
     const hidden = [];
     for (const w = document.createTreeWalker(e, NodeFilter.SHOW_TEXT); w.nextNode(); ) if (squeeze(w.currentNode.nodeValue)) hidden.push(squeeze(w.currentNode.nodeValue));
-    return hidden.length ? hidden : [e.getAttribute('title') || e.getAttribute('aria-label') || icon && ICONS[icon] || 'значок ' + e.className.replace(/\b(selector|focus|binded|button|layer--\w+)(?=\s|$)/g, '').trim().split(/\s+/)[0]];
+    return hidden.length ? hidden : [e.getAttribute('title') || e.getAttribute('aria-label') || icon && ICONS[icon] || 'значок ' + (e.id || e.className.replace(/\b(selector|focus|binded|button|layer--\w+)(?=\s|$)/g, '').trim().split(/\s+/)[0])];
   }
   const label = e => parts(e).join(' · ').slice(0, 200);
   /** Элемент одной строкой: [номер] вид: надпись (состояние). */

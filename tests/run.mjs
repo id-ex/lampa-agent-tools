@@ -2,7 +2,7 @@
 // Lampa скачивается с GitHub при первом запуске и остаётся в кэше; TMDB и источник — учебные, сеть больше не нужна.
 import { spawn, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, normalize } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -11,8 +11,12 @@ const HERE = dirname(fileURLToPath(import.meta.url)), CACHE = join(homedir(), '.
 const PLUGIN = process.env.PLUGIN || join(HERE, '../lampa-agent-tools.js'), PORT = 20000 + Math.floor(Math.random() * 20000), HOME = `http://127.0.0.1:${PORT}`;
 const wait = ms => new Promise(r => setTimeout(r, ms));
 mkdirSync(CACHE, { recursive: true });
-const VIDEO = join(CACHE, 'video.mp4');
-if (!existsSync(VIDEO)) execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=s=320x180:r=5:d=600', '-pix_fmt', 'yuv420p', '-g', '25', '-movflags', '+faststart', VIDEO]);
+// в кэш — через временный файл: прогонов может быть несколько сразу
+const VIDEO = join(CACHE, 'video.mp4'), PART = `${process.pid}.part`;
+if (!existsSync(VIDEO)) {
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=s=320x180:r=5:d=600', '-pix_fmt', 'yuv420p', '-g', '25', '-movflags', '+faststart', '-f', 'mp4', VIDEO + PART]);
+  renameSync(VIDEO + PART, VIDEO);
+}
 
 // ── учебный TMDB
 const TV = { id: 71712, name: 'Хороший доктор', original_name: 'The Good Doctor', number_of_seasons: 3, number_of_episodes: 30, first_air_date: '2017-09-25', vote_average: 8.4, vote_count: 9000, overview: 'Врач.', genres: [], production_companies: [], production_countries: [], seasons: [1, 2, 3].map(n => ({ season_number: n, episode_count: 10, name: 'Сезон ' + n })) };
@@ -40,7 +44,8 @@ async function file(path) {
   if (!r.ok) return null;
   mkdirSync(dirname(at), { recursive: true });
   const b = Buffer.from(await r.arrayBuffer());
-  writeFileSync(at, b);
+  writeFileSync(at + PART, b);
+  renameSync(at + PART, at);
   return b;
 }
 const server = createServer(async (q, r) => {
@@ -186,6 +191,12 @@ const TESTS = {
     s = await lampa({ do: 'back' }); s = await lampa({ do: 'press', text: 'TorrServer' }); const n = num(s, '] поле:');
     s = await lampa({ do: 'press', n }); is('слой', s.over, 'ввод'); if (s.view.length > 6) throw new Error('клавиатура по буквам: ' + s.view.length);
     s = await lampa({ do: 'type', text: '192.168.1.7:8090', enter: true }); is('слой', s.over, 'настройки'); has(s, /поле: .*192\.168\.1\.7:8090/);
+  },
+  'страница расширений и чужое окно': async () => {
+    await fresh(seen, { season: 2 }); await wait(800); await lampa({ do: 'press', text: 'Настройки' }); await lampa({ do: 'press', text: 'Расширения' }); await wait(1500);
+    const s = await lampa({ do: 'screen' }); is('слой', s.over, 'другое окно'); has(s, /Добавить плагин/, /source\.js/); is('закрылось', (await lampa({ do: 'back' })).view.some(x => /source\.js/.test(x)), false);
+    await js(`document.body.insertAdjacentHTML('beforeend', '<div style="position:fixed;inset:0;z-index:99"><div class="selector">Купи слона</div></div>'); 1`);
+    has(await lampa({ do: 'screen' }), 'кнопка: Купи слона'); plays(await lampa({ do: 'play', title: 'Хороший доктор' }), 2, 9);
   },
   'поиск: ввести слово и открыть найденное': async () => {
     await fresh(seen); await wait(800); let s = await lampa({ do: 'press', text: 'Поиск' }); is('слой', s.over, 'поиск'); has(s, /поле: «»/);
