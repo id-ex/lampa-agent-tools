@@ -5,9 +5,11 @@
     python3 agent.py --host 0.0.0.0       # Lampa на другом устройстве домашней сети
     curl -d '{"do": "library"}' http://127.0.0.1:9127/do
 
+    python3 agent.py --mcp                # инструмент lampa для Claude Code и любых агентов с MCP (stdio)
+
 Команды принимаются только с этого компьютера и не со страниц браузера. Зависимостей нет.
 """
-import argparse, http.server, itertools, json, queue, select, socket, threading, time
+import argparse, http.server, itertools, json, queue, select, socket, sys, threading, time, urllib.error, urllib.request
 
 orders, answers, number = queue.Queue(), {}, itertools.count(1)
 HOLD = 20    # сколько секунд плагин ждёт поручения в одном запросе
@@ -80,10 +82,65 @@ class Agent(http.server.BaseHTTPRequestHandler):
         pass
 
 
+TOOL = {
+    "name": "lampa",
+    "description": "Фильмы и сериалы в Lampa: включить, продолжить, узнать, что смотрят, и управлять приложением текстом, без снимков экрана. "
+                   "Команда — в do, её параметры — в params. Включить или продолжить: do=play, params={\"title\": …}. "
+                   "Дерево экрана: do=screen, нажать по номеру: do=press, params={\"n\": 12}. Все команды и параметры: do=help.",
+    "inputSchema": {"type": "object", "required": ["do"], "properties": {
+        "do": {"type": "string", "description": "команда: help, play, player, library, show, search, open, screen, press, type, key, back"},
+        "params": {"type": "object", "description": "параметры команды"}}},
+}
+
+
+def mcp(port):
+    """MCP поверх stdio. Команды идут в /do, поэтому сервер может быть и чужим: порт один на всех."""
+    def call(args):
+        body = json.dumps({**(args.get("params") or {}), "do": args.get("do")}).encode()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/do", body, timeout=LIMIT + 10) as r:
+                data = json.load(r)
+        except urllib.error.HTTPError as e:
+            data = json.load(e)
+        bad = set(data) == {"error"} if isinstance(data, dict) else False
+        return {"content": [{"type": "text", "text": data["error"] if bad else json.dumps(data, ensure_ascii=False)}], "isError": bad}
+
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        q = json.loads(line)
+        if "id" not in q:
+            continue  # уведомление, ответа не ждут
+        out, params = {"jsonrpc": "2.0", "id": q["id"]}, q.get("params") or {}
+        if q["method"] == "initialize":
+            out["result"] = {"protocolVersion": params.get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}}, "serverInfo": {"name": "lampa", "version": "2"}}
+        elif q["method"] == "tools/list":
+            out["result"] = {"tools": [TOOL]}
+        elif q["method"] == "tools/call":
+            out["result"] = call(params.get("arguments") or {})
+        elif q["method"] == "ping":
+            out["result"] = {}
+        else:
+            out["error"] = {"code": -32601, "message": "нет такого метода"}
+        print(json.dumps(out, ensure_ascii=False), flush=True)
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=9127)
+    p.add_argument("--mcp", action="store_true", help="говорить по MCP через stdin и stdout")
     a = p.parse_args()
-    print(f"Жду Lampa на http://{a.host}:{a.port}/lampa, команды — на http://127.0.0.1:{a.port}/do")
-    http.server.ThreadingHTTPServer((a.host, a.port), Agent).serve_forever()
+    try:
+        server = http.server.ThreadingHTTPServer((a.host, a.port), Agent)
+    except OSError:
+        if not a.mcp:
+            raise
+        server = None  # agent.py уже запущен: пользуемся им
+    if a.mcp:
+        if server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+        mcp(a.port)
+    else:
+        print(f"Жду Lampa на http://{a.host}:{a.port}/lampa, команды — на http://127.0.0.1:{a.port}/do")
+        server.serve_forever()
