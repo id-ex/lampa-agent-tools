@@ -195,8 +195,8 @@ const TESTS = {
   'страница расширений и чужое окно': async () => {
     await fresh(seen, { season: 2 }); await wait(800); await lampa({ do: 'press', text: 'Настройки' }); await lampa({ do: 'press', text: 'Расширения' }); await wait(1500);
     const s = await lampa({ do: 'screen' }); is('слой', s.over, 'другое окно'); has(s, /Добавить плагин/, /source\.js/); is('закрылось', (await lampa({ do: 'back' })).view.some(x => /source\.js/.test(x)), false);
-    await js(`document.body.insertAdjacentHTML('beforeend', '<div style="position:fixed;inset:0;z-index:99"><div class="selector">Купи слона</div></div>'); 1`);
-    has(await lampa({ do: 'screen' }), 'кнопка: Купи слона'); plays(await lampa({ do: 'play', title: 'Хороший доктор' }), 2, 9);
+    await js(`document.body.insertAdjacentHTML('beforeend', '<div style="position:fixed;inset:0;z-index:99"><div class="selector">Купи слона</div><div class="selector" style="visibility:hidden"><span>За краем</span><span class="hide">Отключено</span></div></div>'); 1`);
+    has(await lampa({ do: 'screen' }), 'кнопка: Купи слона', 'кнопка: За краем'); plays(await lampa({ do: 'play', title: 'Хороший доктор' }), 2, 9);
   },
   'поиск: ввести слово и открыть найденное': async () => {
     await fresh(seen); await wait(800); let s = await lampa({ do: 'press', text: 'Поиск' }); is('слой', s.over, 'поиск'); has(s, /поле: «»/);

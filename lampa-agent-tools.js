@@ -242,8 +242,12 @@
     const seen = String(e.innerText || '').split(/\n+/).map(squeeze).filter(x => x && x !== '●');
     if (seen.length) return seen;
     const icon = Object.keys(ICONS).find(x => e.classList.contains(x));
+    // видимого текста нет: элемент за краем экрана или надпись убрана стилем. Но то, что Lampa спрятала классом hide, — неправда («Отключено» у включённого)
     const hidden = [];
-    for (const w = document.createTreeWalker(e, NodeFilter.SHOW_TEXT); w.nextNode(); ) if (squeeze(w.currentNode.nodeValue)) hidden.push(squeeze(w.currentNode.nodeValue));
+    for (const w = document.createTreeWalker(e, NodeFilter.SHOW_TEXT); w.nextNode(); ) {
+      const t = squeeze(w.currentNode.nodeValue);
+      if (t && t !== '●' && !w.currentNode.parentElement.closest('.hide')) hidden.push(t);
+    }
     return hidden.length ? hidden : [e.getAttribute('title') || e.getAttribute('aria-label') || icon && ICONS[icon] || 'значок ' + (e.id || e.className.replace(/\b(selector|focus|binded|button|layer--\w+)(?=\s|$)/g, '').trim().split(/\s+/)[0])];
   }
   const label = e => parts(e).join(' · ').slice(0, 200);
