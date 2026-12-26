@@ -85,8 +85,10 @@ class Agent(http.server.BaseHTTPRequestHandler):
 TOOL = {
     "name": "lampa",
     "description": "Фильмы и сериалы в Lampa: включить, продолжить, узнать, что смотрят, и управлять приложением текстом, без снимков экрана. "
-                   "Команда — в do, её параметры — в params. Включить или продолжить: do=play, params={\"title\": …}. "
-                   "Дерево экрана: do=screen, нажать по номеру: do=press, params={\"n\": 12}. Все команды и параметры: do=help.",
+                   "Команда — в do, её параметры — в params. Включить или продолжить: play {title, season, episode, voice — озвучка, source, start — с начала}; "
+                   "без season и episode — с места остановки. Что на экране: screen — where говорит, где ты, view — что внутри; "
+                   "press {n: 12} или {text} — нажать или войти в папку (сезон, озвучку), back — выйти. Источники устроены по-разному, "
+                   "иди по ним, как по папкам. player — что играет, пауза, перемотка. open {title} — карточка фильма. Остальное: help.",
     "inputSchema": {"type": "object", "required": ["do"], "properties": {
         "do": {"type": "string", "description": "команда: help, play, player, library, show, search, open, screen, press, type, key, back"},
         "params": {"type": "object", "description": "параметры команды"}}},

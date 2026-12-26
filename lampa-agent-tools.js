@@ -16,9 +16,10 @@
     const list = (url.split('?')[1] || '').split('&').filter(x => x.indexOf('agent=') === 0).map(x => decodeURIComponent(x.slice(6)));
     return list.length ? list : LOCAL.test(url) ? [LOCAL.exec(url)[0] + '/lampa'] : [];
   }
+  var STUB = 90; // секунд: «подпишитесь», «видео недоступно» — серии и фильмы такими короткими не бывают
   var DONE = 90, MEMORY = 'lampa_agent_tools';
   // playing — что сообщил плеер, pressed — последняя нажатая кнопка источника, goal — начатый, но не доведённый до картинки запуск
-  var L = null, playing = null, pressed = '', goal = null;
+  var L = null, playing = null, pressed = '', goal = null, opening = null; // opening — нажатый на странице элемент: сменится список — это была папка
 
   // ── Мелочи
   const wait = ms => new Promise(r => setTimeout(r, ms));
@@ -140,6 +141,8 @@
     const found = await find(o.title), same = pick(found);
     // одноимённая безвестная короткометражка не должна мешать
     if (same.length === 1 || same.length > 1 && (same[0].vote_count || 0) > 20 * ((same[1].vote_count || 0) + 1)) return same[0];
+    const near = items(top()).filter(e => like(label(e), o.title)); // просят открыть не фильм, а то, что на экране
+    if (!same.length && near.length) throw new Error('фильма «' + o.title + '» нет, зато это есть на экране, нажми через press: ' + near.slice(0, 6).map(e => describe(e, marks())).join('; '));
     if (!found.length) throw new Error('Lampa ничего не нашла по «' + o.title + '»');
     throw new Error('точного совпадения нет или их несколько, уточни id: ' + JSON.stringify((same.length ? same : found).slice(0, 6).map(c => brief(c))));
   }
@@ -184,6 +187,14 @@
   const heading = at => { const e = at.title && at.root().querySelector(at.title); return e ? text(e) : ''; };
   const chosen = e => ['selected', 'picked', 'selectbox-item--checked'].some(x => e.classList.contains(x)) && !e.classList.contains('nomark');
   const enter = e => { try { L.Controller.focus(e); } catch (x) { /* не беда: нажатие сработает и без фокуса */ } L.Utils.trigger(e, 'hover:enter'); };
+  /** Источник ещё ищет: Lampa и плагины помечают это по-разному, но слова одни. */
+  function loading() {
+    const a = L.Activity.active(), root = page();
+    if (!root || !isPage(top())) return false;
+    return !!root.closest('.activity--load') || root.classList.contains('activity--load') || a.component !== 'full' && all(root, '[class*="loader"], [class*="loading"], [role="status"], .broadcast__scan').some(e => visible(e) && !e.closest('.selector'));
+  }
+  /** Из чего состоит страница: содержимое, управление списком, описание фильма, шапка Lampa. */
+  const part = e => e.closest('.head') ? 'head' : e.closest('.explorer-card') ? 'about' : e.closest('.torrent-filter') ? 'controls' : 'view';
   /** Отпечаток экрана: по нему видно, подействовало ли нажатие. Фокус не в счёт. */
   function shape() {
     const at = top(), a = L.Activity.active() || {};
@@ -194,6 +205,9 @@
     const was = shape();
     f();
     await until(() => shape() !== was, 2500);
+    await until(() => !loading(), 15000);
+    // «Ошибка» бывает и посреди поиска: один ответ не пришёл, а список через пару секунд появится
+    if (here().component !== 'full' && trouble()) await until(() => !loading() && !trouble(), 8000);
     return await calm(shape, 600, 5000) !== was;
   }
   /** Убрать всё, что лежит поверх страницы: запуск начинается с чистого места. */
@@ -239,23 +253,24 @@
   };
   /** Надпись: видимая, спрятанная стилем, подсказка, имя значка, а в крайнем случае — класс: молча не пропускаем ничего. */
   function parts(e) {
-    const seen = String(e.innerText || '').split(/\n+/).map(squeeze).filter(x => x && x !== '●');
-    if (seen.length) return seen;
-    const icon = Object.keys(ICONS).find(x => e.classList.contains(x));
-    // видимого текста нет: элемент за краем экрана или надпись убрана стилем. Но то, что Lampa спрятала классом hide, — неправда («Отключено» у включённого)
-    const hidden = [];
+    // по кускам разметки, а не строками: чужой источник может поставить надписи впритык
+    const seen = [], hidden = [], icon = Object.keys(ICONS).find(x => e.classList.contains(x));
     for (const w = document.createTreeWalker(e, NodeFilter.SHOW_TEXT); w.nextNode(); ) {
-      const t = squeeze(w.currentNode.nodeValue);
-      if (t && t !== '●' && !w.currentNode.parentElement.closest('.hide')) hidden.push(t);
+      const t = squeeze(w.currentNode.nodeValue), box = w.currentNode.parentElement;
+      if (!t || t === '●' || /^(style|script)$/i.test(box.tagName)) continue;
+      if (box.getClientRects().length && getComputedStyle(box).visibility !== 'hidden') seen.push(t);
+      else if (!box.closest('.hide')) hidden.push(t); // за краем экрана или убрано стилем; а спрятанное классом hide — неправда («Отключено» у включённого)
     }
+    if (seen.length) return seen;
     return hidden.length ? hidden : [e.getAttribute('title') || e.getAttribute('aria-label') || icon && ICONS[icon] || 'значок ' + (e.id || e.className.replace(/\b(selector|focus|binded|button|layer--\w+)(?=\s|$)/g, '').trim().split(/\s+/)[0])];
   }
-  const label = e => parts(e).join(' · ').slice(0, 200);
-  /** Элемент одной строкой: [номер] вид: надпись (состояние). */
-  function describe(e, base) {
+  const short = (t, n) => t.length > n ? t.slice(0, n).trim() + '…' : t;
+  const label = e => short(parts(e).join(' · '), 400);
+  /** Элемент одной строкой: [номер] вид: надпись (состояние). Вид называем, только когда знаем: папка перед нами или серия, решает агент. */
+  function describe(e, base, full) {
     const is = c => e.classList.contains(c), c = e.card_data, line = e.querySelector('.time-line[data-hash]'), state = [];
     const inner = sel => { const x = e.querySelector(sel); return x ? text(x) : ''; };
-    let kind = 'кнопка', t = '';
+    let kind = '', t = '';
     if (c && c.id && name(c) && !c.gender && !c.profile_path) {
       const b = brief(c, base);
       kind = 'карточка';
@@ -263,8 +278,8 @@
       if (b.last) state.push(b.last);
     } else if (is('settings-param')) {
       const type = e.getAttribute('data-type'), value = inner('.settings-param__value'), about = inner('.settings-param__descr');
-      kind = type === 'toggle' ? 'переключатель' : type === 'input' ? 'поле' : type === 'select' ? 'параметр' : 'кнопка';
-      t = (inner('.settings-param__name') || label(e)) + (value ? ' = ' + value : '') + (about ? ' — ' + about.slice(0, 120) : '');
+      kind = type === 'toggle' ? 'переключатель' : type === 'input' ? 'поле' : type === 'select' ? 'параметр' : '';
+      t = (inner('.settings-param__name') || label(e)) + (value ? ' = ' + value : '') + (about ? ' — ' + about : '');
     } else if (is('selectbox-item')) kind = 'пункт';
     else if (is('menu__item') || is('settings-folder')) kind = 'раздел';
     else if (is('torrent-item')) kind = 'раздача';
@@ -275,52 +290,108 @@
     }
     if (chosen(e)) state.push('выбрано');
     if (is('focus')) state.push('в фокусе');
-    return '[' + number(e) + '] ' + kind + ': ' + (t || label(e)) + (state.length ? ' (' + state.join(', ') + ')' : '');
+    return '[' + number(e) + '] ' + (kind ? kind + ': ' : '') + short(t || label(e), full ? 1000 : 160) + (state.length ? ' (' + state.join(', ') + ')' : '');
   }
-  /** Слой сверху вниз, как его читает человек: «# заголовок», текст и элементы. */
-  function tree(at) {
-    const out = [], base = marks(), input = field();
-    let run = [];
-    const flush = () => { const t = run.join(' · ').slice(0, 400); run = []; if (/[\p{L}\p{N}]/u.test(t) && out[out.length - 1] !== t) out.push(t); };
+  /** Слой сверху вниз, как его читает человек: «# заголовок», текст и элементы — порознь содержимое, управление, описание и шапка. */
+  function tree(at, full) {
+    const out = { view: [], controls: [], about: [], head: [] }, base = marks(), input = field();
+    let run = [], to = out.view;
+    const add = x => { if (to[to.length - 1] !== x) to.push(x); };
+    const flush = () => { const t = short(run.join(' · '), full ? 1000 : 160); run = []; if (/[\p{L}\p{N}]/u.test(t)) add(t); };
     const walk = node => node.childNodes.forEach(n => {
       if (n.nodeType === 3) { const t = squeeze(n.nodeValue); if (t && t !== '●') run.push(t); return; }
       if (n.nodeType !== 1 || /^(script|style|svg|img|video|canvas)$/i.test(n.tagName) || !n.getClientRects().length) return;
-      if (input && n === input.e) { flush(); out.push('[' + number(n) + '] поле: «' + input.value + '» — текст вводит команда type'); return; }
-      if (n.classList.contains('search__input') || at.title && n.matches(at.title)) return; // уже сказано: значение поля, название слоя
-      if (n.classList.contains('selector')) { flush(); out.push(describe(n, base)); if (n.querySelector('.selector')) walk(n); return; }
-      if (/(^|[\s_-])title(\s|$)/.test(n.className) && !n.querySelector('.selector') && text(n)) { flush(); out.push('# ' + text(n).slice(0, 200)); return; }
-      walk(n);
+      const place = isPage(at) ? out[part(n)] : out.view;
+      if (place !== to) { flush(); const was = to; to = place; one(n); flush(); to = was; } else one(n);
     });
+    const one = n => {
+      if (input && n === input.e) { flush(); add('[' + number(n) + '] поле: «' + input.value + '» — текст вводит команда type'); return; }
+      if (n.classList.contains('search__input') || at.title && n.matches(at.title)) return; // уже сказано: значение поля, название слоя
+      if (n.classList.contains('selector')) { flush(); add(describe(n, base, full)); if (n.querySelector('.selector')) walk(n); return; }
+      if (/(^|[\s_-])title(\s|$)/.test(n.className) && !n.querySelector('.selector') && text(n)) { flush(); add('# ' + short(text(n), 200)); return; }
+      walk(n);
+    };
     if (at.root()) walk(at.root());
     flush();
-    if (isPage(at)) { out.push('# Шапка'); all(document, '.head .selector').filter(visible).forEach(e => out.push(describe(e, base))); }
+    if (isPage(at)) out.head = all(document, '.head .selector').filter(visible).map(e => describe(e, base, full).replace(/ \(в фокусе\)$/, ''));
     return out;
   }
+
+  // ── Путь: что открыто внутри одной страницы, как папки в проводнике
+  // Сезон, озвучку, раздачу источник показывает на той же странице, и по списку не понять, внутри чего он. Нажали, и список
+  // сменился — это папка; вернулся список, который уже был, — из неё вышли. Нажатия человека с пульта считаются так же.
+  const trails = new WeakMap();
+  const here = () => L.Activity.active() || {};
+  const path = () => (trails.get(here()) || []).map(x => x.name);
+  const content = () => items(top()).filter(e => part(e) === 'view');
+  const listing = () => content().map(e => squeeze(e.textContent));
+  /** Тот же список, даже если источник дописал его позже: новые строки в конце, «2 из 2 серий» в строке. */
+  const same = (a, b) => { const n = Math.min(a.length, b.length); if (!n) return a.length === b.length; for (let i = 0; i < n; i++) if (a[i].indexOf(b[i]) && b[i].indexOf(a[i])) return false; return true; };
+  function settle() {
+    if (!isPage(top()) || loading()) return;
+    const a = here(), now = listing(), film = x => (x.movie || x.card || {}).id;
+    // источник открывает папку не на месте, а новой страницей: путь продолжается на ней
+    if (opening && opening.name && opening.at !== a && opening.at.component !== 'full' && !trails.has(a) && film(a) && film(a) === film(opening.at)) {
+      const title = opening.at.title === a.title, was = (trails.get(opening.at) || []).concat(title ? [] : { name: opening.at.title });
+      trails.set(a, was.concat(title || plain(a.title).indexOf(plain(opening.name)) < 0 ? { name: opening.name } : []).filter(x => x.name).map(x => ({ name: x.name, list: [] })));
+      opening = null;
+    }
+    const trail = trails.get(a) || [], back = trail.findIndex(x => same(x.list, now));
+    if (!now.length) return;
+    if (back >= 0) trails.set(a, trail.slice(0, back));
+    else if (!opening || opening.at !== a || same(opening.list, now)) return; // ничего не нажимали или ещё не открылось
+    else trails.set(a, opening.name ? trail.concat({ name: opening.name, list: opening.list }) : []); // сменили источник или фильтр — прежний путь не годится
+    opening = null;
+  }
+  function entered(e) {
+    settle();
+    if (!isPage(top()) || !page() || !page().contains(e)) return;
+    const what = part(e);
+    if (what === 'view' || what === 'controls') opening = { at: here(), list: listing(), name: what === 'view' ? short(parts(e)[0], 80) : '' };
+  }
+  const ROUTES = MEMORY + '_routes';
+  const routes = () => { try { return JSON.parse(localStorage.getItem(ROUTES) || '{}'); } catch (e) { return {}; } };
+  /** Источник и открытые в нём папки: по ним видно, в какой озвучке играет. */
+  const trail = () => [here().title].concat(path()).filter(Boolean).join(' › ');
   function player() {
     const v = video(), o = playing ? Object.assign({}, playing) : {};
+    if (path().length) o.where = trail();
     if (v) { o.position = clock(v.currentTime); if (isFinite(v.duration)) o.length = clock(v.duration); o.state = v.paused ? 'пауза' : 'играет'; }
     return o;
   }
   /** «Пусто», «Ошибка» — то, что источник пишет вместо списка. */
   function trouble() {
     const root = page(), e = root && all(root, '[class*="empty"], [class*="error"]').filter(x => visible(x) && text(x) && !x.closest('.selector'))[0];
-    return e ? text(e).slice(0, 200) : '';
+    return e && !loading() ? text(e).slice(0, 200) : '';
   }
+  /** Где мы и что здесь. Главное — первым: если агент запомнит только начало ответа, потеряется наименее нужное. */
   function screen(o) {
-    const at = top(), a = L.Activity.active() || {}, c = a.component === 'full' ? a.card : a.movie, q = plain(o && o.find), from = Math.max(1, o && o.from || 1), limit = o && o.limit || 100;
-    const out = { page: a.title || c && c.id && name(c) || a.component || '' };
-    if (c && c.id) out.card = brief(c, marks());
+    settle();
+    const all = o && o.all, q = plain(o && o.find), from = Math.max(1, o && o.from || 1), limit = o && o.limit || 100;
+    const at = top(), a = here(), c = a.component === 'full' ? a.card : a.movie, known = c && c.id, b = known && brief(c, marks()), t = tree(at, all);
+    const site = a.title && !(known && plain(a.title) === plain(name(c))) ? a.title : known ? '' : a.component || '';
+    const out = { where: [known && b.title + ' (' + [b.type, b.year, 'id ' + b.id].filter(Boolean).join(', ') + ')', site].concat(path(), isPage(at) ? '' : heading(at) || at.name).filter(Boolean).join(' › ') };
     if (!isPage(at)) out.over = at.name;
-    if (heading(at)) out.title = heading(at);
     if (playerOpen()) out.player = player();
-    const lines = tree(at).filter(x => !q || plain(x).indexOf(q) >= 0);
+    if (b && b.last) out.watched = b.last;
+    const before = known && routes()[key(c)];
+    if (before && isPage(at) && [site].concat(path()).join(' › ') !== before) out.before = 'в прошлый раз смотрели здесь: ' + before;
+    if (loading()) out.loading = 'источник ещё ищет, список неполный: повтори screen';
+    let lines = all || q ? t.view.concat(t.controls, t.about, t.head) : t.view;
+    if (q) lines = lines.filter(x => plain(x).indexOf(q) >= 0);
     out.view = lines.slice(from - 1, from - 1 + limit);
     if (from - 1 + limit < lines.length) out.more = 'ещё ' + (lines.length - from + 1 - limit) + ' строк: screen с from: ' + (from + limit);
+    if (isPage(at) && a.component === 'full' && sources().length) out.sources = sources().map(e => '[' + number(e) + '] ' + title(e)); // Lampa прячет их за кнопкой «Смотреть»
+    if (!all && !q) {
+      if (t.controls.length) out.controls = t.controls;
+      const hidden = [t.about.length && 'описание', t.head.length && 'шапка Lampa (поиск, настройки)'].filter(Boolean);
+      if (hidden.length) out.hidden = hidden.join(', ') + ' — screen с all: true';
+    }
     return out;
   }
   /** Элемент по номеру из дерева или по надписи. Неясно — ошибка с тем, что есть, а не нажатие наугад. */
   function pick(o) {
-    const at = top(), input = field(), list = items(at).concat(input ? [input.e] : []);
+    const at = top(), input = field(), found = items(at).concat(input ? [input.e] : []), list = found.concat(isPage(at) && here().component === 'full' ? sources().filter(e => found.indexOf(e) < 0) : []);
     if (o.n) {
       const e = list.find(x => numbers.get(x) === +o.n);
       if (!e) throw new Error('элемента ' + o.n + ' на экране уже нет, вот новый экран: ' + JSON.stringify(screen({ limit: 60 })));
@@ -328,7 +399,7 @@
     }
     const q = plain(o.text);
     if (!q) throw new Error('нужен n — номер из screen — или text — надпись');
-    const names = e => parts(e).concat(label(e), e.card_data ? name(e.card_data) || '' : '').map(plain);
+    const names = e => parts(e).concat(label(e), e.card_data ? name(e.card_data) || '' : '', e.classList.contains('full-start__button') ? title(e) : '').map(plain);
     const exact = list.filter(e => names(e).indexOf(q) >= 0), near = exact.length ? exact : list.filter(e => plain(label(e)).indexOf(q) >= 0);
     if (!near.length) throw new Error('«' + o.text + '» на экране нет, вот что есть: ' + JSON.stringify(screen({ limit: 60 })));
     if (!exact.length && near.length > 1) throw new Error('подходит несколько, уточни номер: ' + JSON.stringify(near.slice(0, 12).map(e => describe(e, marks()))));
@@ -338,13 +409,11 @@
   // ── Источники: кнопки, которые добавили в карточку установленные плагины
   const CORE = /button--(play|book|rating|reaction|subscribe|options|priority)|view--trailer|shots/;
   const sign = b => Array.from(b.classList).filter(x => !/^(focus|hide|selector|full-start__button|hover)$/.test(x)).sort().join('.') + '|' + String(b.textContent || '').replace(/\s+/g, ' ').trim();
+  /** Одно название — один источник. Lampa держит на карточке и вынесенную кнопку, и её спрятанный двойник, а он может не работать: берём видимую. */
   function sources() {
-    const root = page(), ids = {};
-    return !root ? [] : all(root, '.full-start__button').filter(b => {
-      const id = sign(b);
-      if (CORE.test(b.className) || ids[id]) return false;
-      return ids[id] = true;
-    });
+    const root = page(), list = !root ? [] : all(root, '.full-start__button').filter(b => !CORE.test(b.className) && title(b)), best = {};
+    list.forEach(b => { const t = plain(title(b)); if (!best[t] || visible(b) && !visible(best[t])) best[t] = b; });
+    return list.filter(b => best[plain(title(b))] === b);
   }
   const title = b => String(b.textContent || '').replace(/\s+/g, ' ').trim() + (/lampac/.test(b.className) ? ' (Lampac)' : /online_mod/.test(b.className) ? ' (Online Mod)' : '');
   const torrent = b => /torrent/.test(b.className);
@@ -374,13 +443,30 @@
     await calm(() => sources().length, 600, 3000); // плагины добавляют свои кнопки чуть позже
   }
 
-  const season = s => { const m = /(?:^|\s)(\d+)\s*(?:сезон|season)|(?:сезон|season)\s*(\d+)/i.exec(s); return m ? +(m[1] || m[2]) : 0; };
+  /** Номер сезона по надписи. «3 сезона», «3 seasons» — это счёт, а не третий сезон. */
+  const season = s => { const m = /(?:^|\s)(\d+)[\s·.]*(?:сезон|season)(?![а-яa-z])|(?:сезон|season)[\s·:№#]*(\d+)/i.exec(s); return m ? +(m[1] || m[2]) : 0; };
+  /** Серия по надписи: «S1 · E01», «2 сезон 9 серия», «Серия 9». «2 из 2 серий» — это не серия, а счёт. */
+  function numbered(t) {
+    const se = /(?:^|[^a-zа-я0-9])s(\d+)[\s·.:x-]*e(\d+)/i.exec(t);
+    if (se) return { s: +se[1], e: +se[2] };
+    const e = /(?:^|\s)(\d+)[\s·.]*(?:серия|эпизод|episode)(?![а-яa-z])|(?:серия|эпизод|episode)[\s·№#]*(\d+)/i.exec(t);
+    return e ? { s: season(t), e: +(e[1] || e[2]) } : null;
+  }
+  /** Все слова просьбы есть в надписи: «rudub» — это «MVO | RuDub · 2 из 2 серий». */
+  const like = (t, want) => { const words = plain(want).split(' '), p = plain(t); return !!words[0] && words.every(w => p.indexOf(w) >= 0); };
   /** Что ответить на открывшийся список. Пусто — ответа не знаем. Каждый ответ даём один раз, чтобы не ходить по кругу. */
   function answer(at, g) {
     const list = items(at), did = g.did;
     if (!did.resume && list.length === 2 && /\d:\d\d/.test(text(list[0]))) { did.resume = true; return list[g.from ? 0 : 1]; } // «Продолжить с …?» спрашивает сама Lampa
+    if (g.voice && !did.voiced) {
+      const v = list.find(e => like(label(e), g.voice));
+      if (v) { did.voiced = true; did.filter = false; return v; } // список перерисуется, сезон в фильтре выберем вторым заходом
+      const group = !did.voices && list.find(e => /перевод|озвуч|voice|translat|dub/i.test(label(e)));
+      if (group) { did.voices = true; return group; }
+      if (did.voices) return null; // открыли список озвучек, а нужной нет: пусть выберет агент
+    }
     if (!g.s || did.season) return null;
-    const group = did.filter && !did.group && list.find(e => /^\s*(сезон|season)/i.test(text(e)) && !chosen(e));
+    const group = (did.filter || did.voiced) && !did.group && list.find(e => /^\s*(сезон|season)/i.test(text(e)) && !chosen(e));
     if (group) { did.group = true; return group; }
     const hit = list.find(e => season(text(e)) === g.s);
     if (hit) did.season = true;
@@ -390,21 +476,34 @@
   function step(at, g) {
     const list = items(at), did = g.did, id = hash(g.card, g.s, g.e);
     const rows = list.filter(e => e.querySelector('.time-line[data-hash]')), hit = rows.filter(e => e.querySelector('.time-line').getAttribute('data-hash') === id);
+    const controls = list.filter(e => part(e) === 'controls').map(label).join(' '), filter = list.find(e => e.classList.contains('filter--filter'));
+    /** Серию нашли, но просили другую озвучку: ищем её в фильтре, а нет фильтра — спрашиваем. */
+    const wrong = e => g.voice && !did.voiced && !like([label(e), path().join(' '), controls].join(' '), g.voice);
+    const refine = () => { if (!filter || did.refined) return null; did.refined = did.filter = true; return filter; };
+    if (hit.length && wrong(hit[0])) return refine();
     if (hit.length) { did.row = true; const e = hit.find(x => x.classList.contains('focus')) || hit[0]; g.row = text(e).slice(0, 120); return e; }
     if (!g.s) return null;
-    const folder = !did.folder && list.find(e => season(text(e)) === g.s && !/сери|episode/i.test(text(e)) && !/filter/.test(e.className));
+    // источник не ставит отметок Lampa: узнаём по надписи, сезон — из неё же или из открытой папки
+    settle();
+    const inside = path().map(season).filter(Boolean).pop() || (g.card.number_of_seasons === 1 ? 1 : 0);
+    const named = rows.length || !isPage(at) ? null : list.filter(e => part(e) === 'view').find(e => { const v = numbered(label(e)); return v && v.e === g.e && (v.s || inside) === g.s; });
+    if (named && wrong(named)) return refine();
+    if (named) { did.row = true; g.row = label(named).slice(0, 120); return named; }
+    const folder = !did.folder && list.find(e => season(label(e)) === g.s && !numbered(label(e)) && !/filter/.test(e.className));
     if (folder) { did.folder = true; return folder; }
-    const filter = !did.filter && rows.length && list.find(e => e.classList.contains('filter--filter'));
-    if (filter) { did.filter = true; return filter; }
+    const voice = g.voice && !did.voiced && list.find(e => part(e) === 'view' && like(label(e), g.voice) && !numbered(label(e)));
+    if (voice) { did.voiced = true; return voice; }
+    if (filter && !did.filter && rows.length) { did.filter = true; return filter; }
     return null;
   }
   /**
    * Ведёт запуск g к картинке: на каждом шаге смотрит на верхний слой и делает одно действие.
    * Не дольше g.until: агент ждёт ответа не вечно.
-   * «playing» — идёт, «ask» — нужен выбор, которого мы не знаем, «none» — серии здесь нет, «silent» — нажали, а видео не пошло.
+   * «stub» — вместо фильма короткая заглушка источника,
+   * «playing» — идёт, «ask» — нужен выбор, которого мы не знаем: вопрос источника или незнакомый список, «none» — серии здесь нет, «silent» — нажали, а видео не пошло.
    */
   async function walk(g) {
-    let end = Math.min(g.until, Date.now() + 25000), empty = 0, closed = 0, starting = false;
+    let end = Math.min(g.until, Date.now() + 25000), failed = 0, closed = 0, starting = false, was = '', since = Date.now();
     const start = () => { if (!starting) { starting = true; end = Math.min(g.until, Date.now() + 45000); } };
     if (g.did.row) start();
     for (; Date.now() < end; await wait(300)) {
@@ -413,18 +512,31 @@
       if (at.name === 'плеер') {
         start();
         const v = video();
-        if (v && v.duration > 0 && v.readyState >= 2) return 'playing';
+        if (v && v.duration > 0 && v.readyState >= 2) return v.duration < STUB ? 'stub' : 'playing';
       } else if (at.name === 'список') {
         const e = answer(at, g);
         if (e) enter(e);
-        else if (g.did.filter && !g.did.row && closed++ < 4) at.close(); // этот фильтр открыли мы сами; выбрав сезон, он показывается снова
+        else if ((g.did.filter || g.did.voiced) && !g.did.row && !(g.voice && !g.did.voiced && g.did.voices) && closed++ < 4) at.close(); // этот фильтр открыли мы сами; выбрав сезон, он показывается снова
         else return 'ask';
         await wait(700);
       } else if (!g.did.row && at.root()) {
         const e = step(at, g);
         if (e) { enter(e); if (g.did.row) start(); await wait(700); continue; }
         if (at.name === 'окно' && items(at).length || at.root().querySelector('.torrent-item')) return 'ask';
-        if (isPage(at) && trouble() && L.Activity.active().component !== 'full') { if (++empty > 3) return 'none'; await wait(900); } else empty = 0;
+        // источник перебирает серверы: «ошибка» и «подключаюсь» сменяют друг друга, и только долгая ошибка — ответ
+        if (loading()) { failed = 0; end = Math.min(g.until, Math.max(end, Date.now() + 15000)); continue; }
+        if (isPage(at) && trouble() && L.Activity.active().component !== 'full') { 
+          failed = failed || Date.now();
+          // источник мог сам полезть вглубь и споткнуться: шаг назад часто возвращает рабочий список
+          if (Date.now() - failed > 5000 && !g.did.back) { const was = here(); g.did.back = true; L.Controller.back(); await wait(1000); if (here() !== was) return 'none'; failed = 0; }
+          if (failed && Date.now() - failed > 9000) return 'none';
+          continue;
+        }
+        failed = 0;
+        // список загрузился, стоит на месте, а нужной серии в нём не видно: дальше выбирает агент
+        const now = shape();
+        if (now !== was || loading()) { was = now; since = Date.now(); }
+        else if (isPage(at) && Date.now() - since > 3000 && L.Activity.active().component !== 'full' && content().length) return 'ask';
       }
     }
     return starting ? 'silent' : 'none';
@@ -439,10 +551,13 @@
   }
   /** Пройти путь и рассказать, чем кончилось. */
   async function finish(g) {
+    if (!g.memory) g.memory = JSON.stringify(memory());
+    if (!('mark' in g)) g.mark = Object.assign({}, mark(marks()[hash(g.card, g.s, g.e)]) || { percent: 0, time: 0, duration: 0 });
     const how = await walk(g), out = { playing: how === 'playing', title: name(g.card), source: g.source };
     if (g.s) { out.season = g.s; out.episode = g.e; }
     if (g.name) out.name = g.name;
     if (g.row) out.row = g.row;
+    if (path().length) out.where = trail();
     if (g.failed.length) out.missing_in = g.failed;
     if (how === 'playing') {
       if (playing && playing.external) return Object.assign(out, { player: 'внешний', from: clock(g.from) });
@@ -450,17 +565,34 @@
       const v = video();
       return Object.assign(out, v ? { from: clock(v.currentTime), length: clock(v.duration) } : { playing: false, why: 'плеер закрылся' });
     }
-    if (how === 'ask') { goal = g; g.asked = shape(); return Object.assign(out, { why: 'источник спрашивает: выбери через press по номеру, дальше до видео доведу сам', screen: screen({ limit: 60 }) }); }
+    if (how === 'ask') { goal = g; g.asked = shape(); return Object.assign(out, { why: 'нужен выбор: нажми подходящее через press (озвучку, сезон, раздачу), дальше до видео доведу сам', screen: screen({ limit: 60 }) }); }
+    if (how === 'stub') { // Lampa сочтёт серию досмотренной — возвращаем прежнюю отметку
+      const id = hash(g.card, g.s, g.e), length = Math.round(video().duration);
+      L.Player.close();
+      localStorage.setItem(MEMORY, g.memory); // и удачным источником не считаем
+      await wait(1500);
+      L.Timeline.update(Object.assign({ hash: id }, g.mark || { percent: 0, time: 0, duration: 0 }));
+      return Object.assign(out, { failed: true, why: 'вместо видео заглушка на ' + length + ' с', screen: screen({ limit: 40 }) });
+    }
     const noty = document.querySelector('.noty--visible');
     return Object.assign(out, { failed: true, why: (how === 'silent' ? 'видео пока не началось, может ещё загружаться: проверь через player' : 'серии в списке нет') + (trouble() || noty ? ': ' + (trouble() || text(noty)) : ''), screen: screen({ limit: 40 }) });
   }
   async function play(o) {
     const begun = Date.now();
-    const c = await card(o), t = o.season || o.episode ? { s: o.season || (last(seen(c, marks())) || { s: 1 }).s, e: o.episode || 1 } : await next(c);
+    settle();
+    // «включи вторую серию» — это про то, что открыто: фильм на странице и сезон, в папке которого стоим
+    const now = here(), film = now.movie || now.card, some = o.season || o.episode, asked = some && !o.title && !o.id && film && film.id ? { id: key(film) } : o;
+    const c = await card(asked), inside = film && film.id && key(film) === key(c) ? path().map(season).filter(Boolean).pop() : 0;
+    const t = some ? { s: o.season || inside || (last(seen(c, marks())) || { s: 1 }).s, e: o.episode || 1 } : await next(c);
     if (t.over) return { playing: false, title: name(c), why: 'всё вышедшее просмотрено, последняя — ' + place(t.after) };
     if (t.soon) return { playing: false, title: name(c), why: place(t.after) + ' досмотрена, следующая (' + place(t) + ') ещё не вышла', date: t.soon };
     if (o.season || o.episode) { const v = mark(marks()[hash(c, t.s, t.e)]); t.from = v && v.percent < DONE ? v.time || 0 : 0; }
     if (o.start) t.from = 0;
+    if (inside && !o.source) { // серия лежит в открытой папке: включаем здесь, озвучка останется той же
+      await clear();
+      const g = { card: c, s: t.s, e: t.e, from: t.from || 0, name: t.name, voice: o.voice, source: here().title, failed: [], did: {}, until: begun + 60000 }, e = here() === now && step(top(), g);
+      if (e && g.did.row) { playing = null; enter(e); const out = await finish(g); if (!out.failed) return out; }
+    }
     await open(c);
     const list = order(c, o.source), failed = [], shown = {}, end = begun + 90000;
     if (!list.length) throw new Error('в карточке нет ни одного источника: в Lampa не установлен плагин для просмотра');
@@ -469,7 +601,7 @@
       if (failed.length) await open(c);
       const button = sources().find(x => sign(x) === sign(b));
       if (!button) continue;
-      const g = { card: c, s: t.s, e: t.e, from: t.from || 0, name: t.name, source: title(b), failed: failed, did: {}, until: begun + 135000 };
+      const g = { card: c, s: t.s, e: t.e, from: t.from || 0, name: t.name, voice: o.voice, source: title(b), failed: failed, did: {}, until: begun + 135000 };
       playing = null;
       pressed = sign(button);
       L.Utils.trigger(button, 'hover:enter');
@@ -495,13 +627,13 @@
     help: {
       about: 'Этот список команд со схемами параметров.',
       run: async () => ({
-        about: 'Управление Lampa текстом, снимки экрана не нужны. Посмотреть фильм или сериал — сразу play. Остальное — как в браузере: screen даёт дерево окна, у каждого элемента номер в [скобках], press нажимает по номеру и возвращает новое дерево.',
+        about: 'Управление Lampa текстом, снимки экрана не нужны. Посмотреть фильм или сериал — сразу play. Остальное — как в браузере: screen даёт дерево окна, у каждого элемента номер в [скобках], press нажимает по номеру и возвращает новое дерево. Источники устроены по-разному: сезоны, озвучки и раздачи бывают папками. Иди по ним, как по папкам с файлами: where говорит, где ты, view — что внутри, back выводит наружу.',
         commands: Object.keys(COMMANDS).map(k => ({ name: k, description: COMMANDS[k].about, parameters: { type: 'object', properties: COMMANDS[k].params || {}, required: COMMANDS[k].need || [] } }))
       })
     },
     play: {
-      about: 'Включить фильм или серию одним вызовом: сам открывает карточку, находит источник, серию и место. Без season и episode — место остановки или следующая вышедшая серия, без title и id — последнее из истории. Если источник спросил то, чего плагин не знает, вернёт screen: ответь один раз через press, до видео он доведёт сам.',
-      params: Object.assign({}, WHICH, { season: param(N, 'сезон'), episode: param(N, 'серия'), start: param(B, 'с начала, а не с сохранённого места'), source: param(S, 'часть названия источника, если нужен определённый') }),
+      about: 'Включить фильм или серию одним вызовом: сам открывает карточку, находит источник, серию и место. Без season и episode — место остановки или следующая вышедшая серия. Без title и id: с episode — серия открытого на экране сериала, без всего — последнее из истории. Если нужен выбор, которого плагин не знает (озвучка, раздача), вернёт screen: выбери через press, до видео он доведёт сам.',
+      params: Object.assign({}, WHICH, { season: param(N, 'сезон'), episode: param(N, 'серия'), voice: param(S, 'озвучка или перевод, если просили: «LostFilm»'), start: param(B, 'с начала, а не с сохранённого места'), source: param(S, 'часть названия источника, если нужен определённый') }),
       run: play
     },
     player: {
@@ -578,17 +710,17 @@
       run: async o => { const base = marks(); return (await find(o.title)).slice(0, Math.min(20, o.limit || 8)).map(c => brief(c, base)); }
     },
     open: {
-      about: 'Открыть карточку на экране и назвать её источники.',
+      about: 'Открыть карточку фильма или сериала и назвать её источники. Папку, озвучку, сезон открывает press.',
       params: WHICH,
       run: async o => { const c = await card(o); await open(c); return Object.assign(brief(c, marks()), { opened: true, sources: sources().map(title) }); }
     },
     screen: {
-      about: 'Что сейчас на экране, деревом сверху вниз: «# заголовок», текст, «[номер] вид: надпись (состояние)». Открытое поверх страницы (over: список, ввод, окно, поиск, плеер, настройки, меню) показывается вместо неё, как и видит человек.',
-      params: { find: param(S, 'только строки с этим текстом'), from: param(N, 'с какой строки, если прошлый ответ кончился на more'), limit: param(N, 'сколько строк, обычно 100') },
+      about: 'Где ты и что здесь. where — путь: фильм › источник › открытые папки (сезон, озвучка) › список поверх; всё из view лежит внутри последнего. watched — что смотрели, before — через какие папки смотрели в прошлый раз. view — содержимое сверху вниз: «# заголовок», текст, «[номер] надпись (состояние)». controls — источник, фильтр. sources на карточке — все установленные источники, нажимаются так же. Описание и шапка Lampa скрыты, о них скажет hidden.',
+      params: { find: param(S, 'только строки с этим текстом, ищет и в скрытом'), all: param(B, 'вместе с описанием и шапкой, без сокращений'), from: param(N, 'с какой строки, если прошлый ответ кончился на more'), limit: param(N, 'сколько строк, обычно 100') },
       run: async o => screen(o)
     },
     press: {
-      about: 'Нажать элемент и получить новый экран. changed: false — нажатие ничего не изменило, повторять незачем.',
+      about: 'Нажать элемент — войти в папку (сезон, озвучку), открыть, выбрать — и получить новый экран. changed: false — нажатие ничего не изменило, повторять незачем.',
       params: { n: param(N, 'номер из screen'), text: param(S, 'или надпись'), hold: param(B, 'долгое нажатие: меню действий') },
       run: async (o, g) => {
         const e = pick(o);
@@ -623,7 +755,7 @@
         return after(f, 0, () => focused() !== was);
       }
     },
-    back: { about: 'Назад: закрыть верхнее окно или вернуться на прошлую страницу.', run: async () => after(() => L.Controller.back()) }
+    back: { about: 'Назад: закрыть верхнее окно, выйти из папки или вернуться на прошлую страницу.', run: async () => after(() => L.Controller.back()) }
   };
   const focused = () => { const e = items(top()).find(x => x.classList.contains('focus')); return e ? number(e) : 0; };
   /** Сделать и показать, что стало. pause — подождать ответа сети, moved — чем ещё могло закончиться, кроме смены экрана. */
@@ -636,10 +768,19 @@
 
   // ── Что запускал сам человек: чтобы продолжать в том же источнике
   function watch() {
+    window.addEventListener('hover:enter', e => { try { if (e.target && e.target.closest) entered(e.target.closest('.selector') || e.target); } catch (x) { /* путь — подсказка, нажатию не мешаем */ } }, true);
     window.addEventListener('hover:enter', e => { const b = e.target && e.target.closest && e.target.closest('.full-start__button'); if (b && !CORE.test(b.className)) pressed = sign(b); }, true);
     const on = external => data => {
       const a = L.Activity.active() || {}, c = data && data.card || a.movie || a.card;
       playing = { title: String(data && data.title || '').replace(/<[^>]+>/g, '').slice(0, 120), external: external };
+      opening = null; // нажали не папку, а видео
+      if (c && c.id && path().length) {
+        const all = routes(), old = Object.keys(all);
+        if (old.length > 300) delete all[old[0]];
+        delete all[key(c)];
+        all[key(c)] = trail();
+        localStorage.setItem(ROUTES, JSON.stringify(all));
+      }
       if (!c || !c.id || !pressed) return;
       const m = memory(), ids = Object.keys(m).filter(k => k !== 'last');
       if (ids.length > 300) delete m[ids[0]];
@@ -652,6 +793,13 @@
     L.Player.listener.follow('destroy', () => { playing = null; });
   }
 
+  /** В списке расширений Lampa пишет «Без названия», если человек не ввёл его сам. Подписываем только свою строку и только пустую. */
+  function signature(p) {
+    if (!p || typeof p !== 'object' || p.name) return;
+    p.name = 'Lampa Agent Tools';
+    p.author = p.author || '@id-ex';
+    try { L.Plugins.save(); } catch (e) { /* останется без названия */ }
+  }
   // ── Связь с агентом
   async function execute(order) {
     const c = order && Object.prototype.hasOwnProperty.call(COMMANDS, order.do) && COMMANDS[order.do];
@@ -660,7 +808,10 @@
     if (lost.length) throw new Error('не хватает: ' + lost.map(k => k + ' — ' + c.params[k].description).join('; '));
     const g = goal; // ответ на вопрос play действует, только пока на экране тот же вопрос
     if (['screen', 'help', 'library', 'show', 'search'].indexOf(order.do) < 0) goal = null;
-    return c.run(order, g);
+    const extra = Object.keys(order).filter(k => k !== 'do' && !(c.params || {})[k]), out = await c.run(order, g);
+    // молча выбросить параметр — значит обмануть: агент решит, что просьба учтена
+    if (extra.length && out && typeof out === 'object' && !Array.isArray(out)) out.ignored = extra.join(', ') + ' — такого параметра нет; есть: ' + (Object.keys(c.params || {}).join(', ') || 'никаких');
+    return out;
   }
   // экран один, а агентов может быть несколько: поручения выполняются по очереди
   let turn = Promise.resolve();
@@ -682,7 +833,9 @@
     if (!L) return;
     await wait(500);
     // из кэша Lampa запускает плагин без адреса — тогда он есть в её списке расширений
-    const saved = () => { try { return (L.Plugins.get() || []).map(p => String(p.url || p)).find(u => /lampa-agent-tools|:9127\/lampa\.js/.test(u)) || ''; } catch (e) { return ''; } };
+    const own = () => { try { return (L.Plugins.get() || []).find(p => /lampa-agent-tools|:9127\/lampa\.js/.test(p.url || p)); } catch (e) { return null; } };
+    const saved = () => { const p = own(); return p ? String(p.url || p) : ''; };
+    signature(own());
     const local = addresses(src), agents = local.length ? local : addresses(saved());
     window.LampaAgentTools.run = run;
     watch();
